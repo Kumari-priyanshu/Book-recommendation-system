@@ -1,91 +1,120 @@
 
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.metrics.pairwise import linear_kernel
 
-# Load cleaned books
+
+# Load datasets
 books = pd.read_csv("data/processed/books_clean.csv")
-
-# Load tag information
 book_tags = pd.read_csv("data/raw/book_tags.csv")
 tags = pd.read_csv("data/raw/tags.csv")
 
-# Connect tag IDs to tag names
-book_tags = book_tags.merge(tags, on="tag_id")
 
-# Select the most frequent 10 tags per book
-book_tags = book_tags.sort_values(
-    ["goodreads_book_id", "count"],
-    ascending=[True, False]
+# Connect tag IDs with tag names
+book_tags = book_tags.merge(
+    tags,
+    on="tag_id",
+    how="inner"
 )
 
+
+# Sort tags by frequency
+book_tags = book_tags.sort_values(
+    by="count",
+    ascending=False
+)
+
+
+# Select top 10 tags for every book
 top_tags = (
     book_tags.groupby("goodreads_book_id")["tag_name"]
     .apply(lambda x: " ".join(x.head(10)))
     .reset_index()
 )
 
-# Connect tags with book information
+
+# Merge tags with book information
 books = books.merge(
     top_tags,
     on="goodreads_book_id",
     how="left"
 )
 
-books["tag_name"] = books["tag_name"].fillna("")
 
-# Combine important book features
+# Handle missing values
+books["tag_name"] = books["tag_name"].fillna("")
+books["authors"] = books["authors"].fillna("")
+
+
+# Combine book features
 books["features"] = (
-    books["title"].fillna("") + " " +
-    books["authors"].fillna("") + " " +
+    books["title"] + " " +
+    books["authors"] + " " +
     books["tag_name"]
 )
 
-# Convert text into numerical vectors
+
+# Convert text into TF-IDF vectors
 vectorizer = TfidfVectorizer(
-    stop_words="english"
+    stop_words="english",
+    max_features=20000
 )
 
 tfidf_matrix = vectorizer.fit_transform(
     books["features"]
 )
 
-# Calculate similarity between books
-similarity = cosine_similarity(tfidf_matrix)
 
-
+# Recommendation function
 def recommend_books(book_title, top_n=5):
 
     matches = books[
-        books["title"].str.lower() ==
-        book_title.lower()
+        books["title"].str.lower() == book_title.lower()
     ]
 
     if matches.empty:
         print("Book not found!")
         return
 
-    index = matches.index[0]
+    book_index = matches.index[0]
 
-    scores = list(enumerate(similarity[index]))
+    # Calculate similarity with all books
+    scores = linear_kernel(
+        tfidf_matrix[book_index],
+        tfidf_matrix
+    ).flatten()
 
-    scores = sorted(
-        scores,
+    # Sort books by similarity
+    similar_books = sorted(
+        enumerate(scores),
         key=lambda x: x[1],
         reverse=True
     )
 
-    scores = scores[1:top_n + 1]
+    print("\nRecommendations for:", book_title)
+    print("-" * 50)
 
-    print("\nBooks recommended for:", book_title)
+    count = 0
 
-    for i, score in scores:
+    for index, score in similar_books:
+
+        # Skip the original book
+        if index == book_index:
+            continue
+
         print(
-            books.iloc[i]["title"],
+            books.iloc[index]["title"],
+            "| Author:",
+            books.iloc[index]["authors"],
             "| Similarity:",
             round(score, 3)
         )
 
+        count += 1
+
+        if count == top_n:
+            break
+
 
 if __name__ == "__main__":
-    recommend_books("The Hunger Games")
+    recommend_books("The Hunger Games (The Hunger Games, #1)")
