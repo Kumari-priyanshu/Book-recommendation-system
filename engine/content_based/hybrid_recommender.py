@@ -95,28 +95,41 @@ def recommend_books(book_title, top_n=5):
     # Avoid recommending the same book
     final_scores[book_index] = -1
 
-    # Sort by final score
-    recommendations = final_scores.argsort()[::-1]
+# Sort books by similarity score
+recommendations = final_scores.argsort()[::-1]
 
-    print("\nRecommendations for:", book_title)
-    print("-" * 60)
+print("\nRecommendations for:", book_title)
+print("-" * 60)
 
-    count = 0
+selected_authors = set()
+count = 0
 
-    for index in recommendations:
+for index in recommendations:
 
-        print(
-            books.iloc[index]["title"],
-            "| Author:",
-            books.iloc[index]["authors"],
-            "| Score:",
-            round(final_scores[index], 3)
-        )
+    recommended_book = books.iloc[index]
 
-        count += 1
+    # Get the primary author
+    author = str(recommended_book["authors"])
+    primary_author = author.split(",")[0].strip().lower()
 
-        if count == top_n:
-            break
+    # Skip if this author is already recommended
+    if primary_author in selected_authors:
+        continue
+
+    selected_authors.add(primary_author)
+
+    print(
+        recommended_book["title"],
+        "| Author:",
+        recommended_book["authors"],
+        "| Score:",
+        round(final_scores[index], 3)
+    )
+
+    count += 1
+
+    if count == top_n:
+        break
 
 
 if __name__ == "__main__":
