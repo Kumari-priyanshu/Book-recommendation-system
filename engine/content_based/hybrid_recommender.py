@@ -17,13 +17,9 @@ book_tags = book_tags.merge(tags, on="tag_id")
 book_tags = book_tags.sort_values("count", ascending=False)
 
 top_tags = (
-    book_tags.groupby("goodreads_book_id")
-    .apply(lambda group: group.head(30))
-    .reset_index(drop=True)
-)
-
-top_tags = (
-    top_tags.groupby("goodreads_book_id")["tag_name"]
+    book_tags.groupby("goodreads_book_id", sort=False)
+    .head(30)
+    .groupby("goodreads_book_id")["tag_name"]
     .apply(list)
     .reset_index()
 )
