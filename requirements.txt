@@ -1,10 +1,12 @@
-
 pandas
 numpy
 scikit-learn
 scipy
+fastapi
+uvicorn
+pymongo
+httpx
+pytest
 matplotlib
 seaborn
 jupyter
-fastapi
-uvicorn
