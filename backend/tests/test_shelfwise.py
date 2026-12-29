@@ -7,11 +7,13 @@ temporary SQLite database files per test so real user data is never polluted.
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.app.config import Settings
+from backend.app.db import profile_store
 from backend.app.main import create_app
 from engine.content_based.recommender_service import ShelfwiseRecommender
 
@@ -45,7 +47,11 @@ def test_health_and_new_anonymous_profile_creation(tmp_path: Path, recommender: 
         assert health["status"] == "ok"
         assert health["datasetLoaded"] is True
         assert health["bookCount"] == 10000
-        assert health["storageBackend"] == "sqlite_fallback"
+        assert health["storageBackend"] == "sqlite"
+        assert health["fallbackReason"] is None
+        # Default SQLite mode must never import PyMongo or its C extension.
+        assert "pymongo" not in sys.modules
+        assert "bson" not in sys.modules
 
         pid = "anon-user-profile-0001"
         res = client.post(f"/api/profiles/{pid}")
@@ -140,12 +146,32 @@ def test_all_interactions_undo_and_duplicate_prevention(tmp_path: Path, recommen
 
 
 def test_unreachable_mongodb_falls_back_to_sqlite_without_data_loss(
-    tmp_path: Path, recommender: ShelfwiseRecommender
+    tmp_path: Path,
+    recommender: ShelfwiseRecommender,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     pid = "anon-fallback-test-0001"
     book_id = _find_book_id(recommender, "The Hobbit")
 
-    # Closed local port triggers immediate connection error -> SQLite fallback.
+    class _FakeAdmin:
+        def command(self, _name: str) -> None:
+            raise ConnectionError("Server selection timed out (simulated)")
+
+    class _FakeMongoClient:
+        def __init__(self, _uri: str, serverSelectionTimeoutMS: int = 2000) -> None:
+            self.admin = _FakeAdmin()
+
+    class _FakePyMongo:
+        @staticmethod
+        def has_c() -> bool:
+            return False
+
+    monkeypatch.setattr(
+        profile_store,
+        "_import_pymongo",
+        lambda: (_FakePyMongo, 1, _FakeMongoClient, RuntimeError),
+    )
+
     with _make_client(
         tmp_path,
         recommender,
@@ -165,6 +191,37 @@ def test_unreachable_mongodb_falls_back_to_sqlite_without_data_loss(
 
         shelf = client.get(f"/api/profiles/{pid}/shelf").json()
         assert book_id in shelf["interactions"]["shortlisted"]
+
+
+def test_blocked_pymongo_extension_falls_back_to_sqlite(
+    tmp_path: Path,
+    recommender: ShelfwiseRecommender,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    pid = "anon-blocked-ext-0001"
+    book_id = _find_book_id(recommender, "Dune")
+
+    def _blocked_import():
+        raise ImportError("DLL load failed while importing _cbson: policy blocked")
+
+    monkeypatch.setattr(profile_store, "_import_pymongo", _blocked_import)
+
+    with _make_client(
+        tmp_path,
+        recommender,
+        mongodb_uri="mongodb://127.0.0.1:27017",
+        db_name="blocked_ext.db",
+    ) as client:
+        health = client.get("/api/health").json()
+        assert health["storageBackend"] == "sqlite_fallback"
+        assert "unavailable or blocked" in (health["fallbackReason"] or "")
+
+        res = client.post(
+            f"/api/profiles/{pid}/interactions",
+            json={"bookId": book_id, "interactionType": "like"},
+        )
+        assert res.status_code == 200
+        assert book_id in res.json()["interactions"]["liked"]
 
 
 def test_recommendations_shift_after_like_and_dislike_and_exclusions(

@@ -246,13 +246,24 @@ class SQLiteProfileStore:
             self._conn.close()
 
 
+def _import_pymongo():
+    """Lazy-import PyMongo only when MongoDB is explicitly configured."""
+    import pymongo
+    from pymongo import ASCENDING, MongoClient
+    from pymongo.errors import DuplicateKeyError
+
+    return pymongo, ASCENDING, MongoClient, DuplicateKeyError
+
+
 class MongoProfileStore:
-    """Optional MongoDB store (used when MONGODB_URI is configured and reachable)."""
+    """Optional MongoDB store (used only when MONGODB_URI is configured and reachable)."""
 
     backend_name = "mongodb"
 
     def __init__(self, uri: str, db_name: str, timeout_ms: int = 2000) -> None:
-        from pymongo import ASCENDING, MongoClient
+        pymongo_mod, ASCENDING, MongoClient, DuplicateKeyError = _import_pymongo()
+        self._duplicate_key_error = DuplicateKeyError
+        self.uses_c_ext = bool(getattr(pymongo_mod, "has_c", lambda: False)())
 
         self._client = MongoClient(uri, serverSelectionTimeoutMS=timeout_ms)
         # Fail fast if unreachable so ResilientProfileStore can fall back immediately.
@@ -329,8 +340,6 @@ class MongoProfileStore:
     def add_interaction(
         self, profile_id: str, book_id: int, interaction_type: str
     ) -> Tuple[str, Dict[str, List[int]]]:
-        from pymongo.errors import DuplicateKeyError
-
         self._ensure_profile_doc(profile_id)
         now = _utc_now()
 
@@ -357,7 +366,7 @@ class MongoProfileStore:
                 {"$set": {"updated_at": now}},
             )
             action = "added"
-        except DuplicateKeyError:
+        except self._duplicate_key_error:
             action = "already_exists"
 
         return action, self._fetch_interactions(profile_id)
@@ -388,7 +397,7 @@ class MongoProfileStore:
 
 
 class ResilientProfileStore:
-    """Prefers MongoDB when configured, safely falling back to durable SQLite."""
+    """Uses durable SQLite by default; lazily enables MongoDB when MONGODB_URI is set."""
 
     def __init__(
         self,
@@ -398,7 +407,8 @@ class ResilientProfileStore:
         mongodb_db_name: str = "shelfwise",
         mongodb_timeout_ms: int = 2000,
     ) -> None:
-        self._fallback = SQLiteProfileStore(sqlite_path, backend_name="sqlite_fallback")
+        default_name = "sqlite_fallback" if mongodb_uri else "sqlite"
+        self._fallback = SQLiteProfileStore(sqlite_path, backend_name=default_name)
         self._active: ProfileStore = self._fallback
         self.fallback_reason: Optional[str] = None
 
@@ -407,7 +417,21 @@ class ResilientProfileStore:
                 self._active = MongoProfileStore(
                     mongodb_uri, mongodb_db_name, timeout_ms=mongodb_timeout_ms
                 )
-                logger.info("Connected to MongoDB profile store (%s).", mongodb_db_name)
+                logger.info(
+                    "Connected to MongoDB profile store (%s, c_ext=%s).",
+                    mongodb_db_name,
+                    getattr(self._active, "uses_c_ext", False),
+                )
+            except ImportError as exc:
+                self.fallback_reason = (
+                    f"Optional MongoDB driver unavailable or blocked ({type(exc).__name__}): {exc}. "
+                    "Using durable SQLite storage."
+                )
+                logger.warning(
+                    "Falling back to SQLite profile store at %s — %s",
+                    sqlite_path,
+                    self.fallback_reason,
+                )
             except Exception as exc:  # noqa: BLE001 - intentional fallback on DB unavailability
                 self.fallback_reason = f"MongoDB unavailable ({type(exc).__name__}): {exc}"
                 logger.warning(
@@ -416,7 +440,7 @@ class ResilientProfileStore:
                     self.fallback_reason,
                 )
         else:
-            self.fallback_reason = "MONGODB_URI not configured; using local SQLite store."
+            self.fallback_reason = None
 
     @property
     def backend_name(self) -> str:
@@ -428,6 +452,7 @@ class ResilientProfileStore:
         except Exception as exc:  # noqa: BLE001 - never discard user writes on DB failure
             if self._active is self._fallback:
                 raise
+            self._fallback.backend_name = "sqlite_fallback"
             self.fallback_reason = (
                 f"MongoDB operation '{method_name}' failed ({type(exc).__name__}); "
                 "switched to durable SQLite fallback."

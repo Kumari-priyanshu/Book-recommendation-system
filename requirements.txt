@@ -4,9 +4,14 @@ scikit-learn
 scipy
 fastapi
 uvicorn
-pymongo
 httpx
 pytest
 matplotlib
 seaborn
 jupyter
+
+# Optional: only needed if you explicitly configure MONGODB_URI.
+# SQLite is the default persistent backend and requires no extra packages.
+# If Windows Smart App Control blocks PyMongo's unsigned _cbson.pyd wheel,
+# install PyMongo from source with pure-Python mode (`python setup.py --no_ext install`).
+# pymongo
