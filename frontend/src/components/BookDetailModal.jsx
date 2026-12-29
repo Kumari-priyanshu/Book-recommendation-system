@@ -1,4 +1,11 @@
 import { useEffect, useState } from "react";
+import { shelfwiseApi } from "../api/client.js";
+
+const SOURCE_LABELS = {
+  open_library: "Open Library",
+  google_books: "Google Books",
+  "open_library+google_books": "Open Library + Google Books",
+};
 
 export default function BookDetailModal({
   book,
@@ -9,9 +16,33 @@ export default function BookDetailModal({
   onMoreLikeThis,
 }) {
   const [imgFailed, setImgFailed] = useState(false);
+  const [enriched, setEnriched] = useState(null);
+  const [metaLoading, setMetaLoading] = useState(false);
 
   useEffect(() => {
     setImgFailed(false);
+    setEnriched(null);
+    if (!book?.bookId) return undefined;
+
+    let cancelled = false;
+    setMetaLoading(true);
+    shelfwiseApi
+      .getBook(book.bookId, { enrich: true })
+      .then((detail) => {
+        if (!cancelled && detail) {
+          setEnriched(detail);
+        }
+      })
+      .catch(() => {
+        // Keep displaying the base Goodbooks-10k record if enrichment fails.
+      })
+      .finally(() => {
+        if (!cancelled) setMetaLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [book?.bookId]);
 
   useEffect(() => {
@@ -25,8 +56,21 @@ export default function BookDetailModal({
 
   if (!book) return null;
 
+  // Preserve recommendation explanation/scores while applying enriched metadata.
+  const display = enriched
+    ? {
+        ...book,
+        ...enriched,
+        explanation: book.explanation || enriched.explanation,
+        scores: book.scores || enriched.scores,
+      }
+    : book;
+
   const isBusy = Boolean(busyAction);
-  const showImage = Boolean(book.coverUrl) && !imgFailed;
+  const coverSrc = display.coverUrl || display.externalCoverUrl;
+  const showImage = Boolean(coverSrc) && !imgFailed;
+  const sourceLabel = SOURCE_LABELS[display.metadataSource] || null;
+  const subjects = Array.isArray(display.subjects) ? display.subjects : [];
 
   return (
     <div
@@ -52,18 +96,18 @@ export default function BookDetailModal({
         </button>
 
         <div className="modal-layout">
-          <div className={`modal-cover ${book.coverTheme || "cover-one"}`}>
+          <div className={`modal-cover ${display.coverTheme || "cover-one"}`}>
             {showImage ? (
               <img
-                src={book.coverUrl}
-                alt={`Cover of ${book.title}`}
+                src={coverSrc}
+                alt={`Cover of ${display.title}`}
                 onError={() => setImgFailed(true)}
               />
             ) : (
               <>
                 <span className="cover-kicker">BOOK DETAILS</span>
-                <strong>{book.title}</strong>
-                <small>{book.authors}</small>
+                <strong>{display.title}</strong>
+                <small>{display.authors}</small>
                 <span className="cover-decoration" aria-hidden="true">
                   ✳
                 </span>
@@ -73,48 +117,82 @@ export default function BookDetailModal({
 
           <div className="modal-content">
             <div className="eyebrow">
-              {book.genres?.length ? book.genres.join(" · ") : "GOODBOOKS-10K"}
+              {display.genres?.length ? display.genres.join(" · ") : "GOODBOOKS-10K"}
             </div>
-            <h2 id="modal-book-title">{book.title}</h2>
+            <h2 id="modal-book-title">{display.title}</h2>
             <p className="modal-author">
-              {book.authors}
-              {book.publicationYear ? ` · ${book.publicationYear}` : ""}
+              {display.authors}
+              {display.publicationYear ? ` · ${display.publicationYear}` : ""}
+              {display.publisher ? ` · ${display.publisher}` : ""}
             </p>
 
             <div className="modal-stats">
               <div>
                 <span>AVG RATING</span>
                 <strong>
-                  ★ {Number(book.averageRating || 0).toFixed(2)}
+                  ★ {Number(display.averageRating || 0).toFixed(2)}
                 </strong>
               </div>
               <div>
                 <span>RATINGS</span>
                 <strong>
-                  {book.ratingsCount
-                    ? book.ratingsCount.toLocaleString()
+                  {display.ratingsCount
+                    ? display.ratingsCount.toLocaleString()
+                    : "Not available"}
+                </strong>
+              </div>
+              <div>
+                <span>PAGES</span>
+                <strong>
+                  {display.pageCount
+                    ? `${display.pageCount}`
+                    : metaLoading
+                    ? "Checking…"
                     : "Not available"}
                 </strong>
               </div>
               <div>
                 <span>ISBN</span>
-                <strong>{book.isbn || "Not in dataset"}</strong>
+                <strong>{display.isbn || "Not available"}</strong>
               </div>
             </div>
 
             <div className="modal-section">
-              <span className="reason-label">DESCRIPTION</span>
+              <div className="modal-section-header">
+                <span className="reason-label">DESCRIPTION</span>
+                {metaLoading && (
+                  <span className="meta-note">Checking Open Library…</span>
+                )}
+                {!metaLoading && sourceLabel && (
+                  <span className="meta-source-pill">{sourceLabel}</span>
+                )}
+              </div>
               <p>
-                {book.description ||
-                  "Not included in the Goodbooks-10k dataset. No description is fabricated."}
+                {display.description ||
+                  (metaLoading
+                    ? "Loading description from external metadata cache…"
+                    : "No description available from Open Library or Google Books.")}
               </p>
             </div>
+
+            {subjects.length > 0 && (
+              <div className="modal-section">
+                <span className="reason-label">SUBJECTS &amp; GENRES</span>
+                <div className="tag-row">
+                  {subjects.slice(0, 8).map((subject) => (
+                    <span key={subject} className="mini-tag subject-tag">
+                      {subject}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="modal-section">
               <span className="reason-label">CLEANED TAGS</span>
               <div className="tag-row">
-                {(book.tags || []).length > 0 ? (
-                  book.tags.map((tag) => (
+                {(display.tags || []).length > 0 ? (
+                  display.tags.map((tag) => (
                     <span key={tag} className="mini-tag">
                       {tag}
                     </span>
@@ -125,10 +203,10 @@ export default function BookDetailModal({
               </div>
             </div>
 
-            {(book.explanation || book.previewReason) && (
+            {(display.explanation || display.previewReason) && (
               <div className="modal-section reason-box">
                 <span className="reason-label">WHY IT APPEARED</span>
-                <p>{book.explanation || book.previewReason}</p>
+                <p>{display.explanation || display.previewReason}</p>
               </div>
             )}
 
@@ -137,7 +215,7 @@ export default function BookDetailModal({
                 type="button"
                 className={`action ${status.liked ? "active-action" : ""}`}
                 disabled={isBusy}
-                onClick={() => onToggleInteraction("like", book.bookId)}
+                onClick={() => onToggleInteraction("like", display.bookId)}
               >
                 {status.liked ? "♥ Liked" : "♡ Like"}
               </button>
@@ -145,7 +223,7 @@ export default function BookDetailModal({
                 type="button"
                 className={`action ${status.shortlisted ? "active-action" : ""}`}
                 disabled={isBusy}
-                onClick={() => onToggleInteraction("shortlist", book.bookId)}
+                onClick={() => onToggleInteraction("shortlist", display.bookId)}
               >
                 {status.shortlisted ? "★ Saved" : "+ Shortlist"}
               </button>
@@ -153,7 +231,7 @@ export default function BookDetailModal({
                 type="button"
                 className={`action ${status.read ? "active-action" : ""}`}
                 disabled={isBusy}
-                onClick={() => onToggleInteraction("read", book.bookId)}
+                onClick={() => onToggleInteraction("read", display.bookId)}
               >
                 {status.read ? "✓ Read" : "Mark read"}
               </button>
@@ -161,7 +239,7 @@ export default function BookDetailModal({
                 type="button"
                 className={`action dismiss-action ${status.disliked ? "active-dislike" : ""}`}
                 disabled={isBusy}
-                onClick={() => onToggleInteraction("dislike", book.bookId)}
+                onClick={() => onToggleInteraction("dislike", display.bookId)}
               >
                 {status.disliked ? "✕ Disliked" : "Dislike"}
               </button>
@@ -171,7 +249,7 @@ export default function BookDetailModal({
               type="button"
               className="primary-button modal-similar-btn"
               onClick={() => {
-                onMoreLikeThis(book);
+                onMoreLikeThis(display);
                 onClose();
               }}
             >

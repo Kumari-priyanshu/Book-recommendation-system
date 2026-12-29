@@ -57,8 +57,12 @@ export default function BookCard({
           <span className="book-genre">
             {book.genres?.[0] || TIER_LABELS[book.popularityTier] || "Book"}
           </span>
-          {book.publicationYear && (
-            <span className="book-year">{book.publicationYear}</span>
+          {(book.publicationYear || book.pageCount) && (
+            <span className="book-year">
+              {book.publicationYear || ""}
+              {book.publicationYear && book.pageCount ? " · " : ""}
+              {book.pageCount ? `${book.pageCount} pp.` : ""}
+            </span>
           )}
         </div>
 

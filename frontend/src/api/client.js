@@ -55,7 +55,9 @@ export const shelfwiseApi = {
   getFilters: () => apiRequest("/meta/filters"),
   searchBooks: (query, limit = 10) =>
     apiRequest(`/books/search?q=${encodeURIComponent(query)}&limit=${limit}`),
-  getBook: (bookId) => apiRequest(`/books/${bookId}`),
+  getBook: (bookId, { enrich = true } = {}) =>
+    apiRequest(`/books/${bookId}?enrich=${enrich ? "true" : "false"}`),
+  getMetadataStatus: () => apiRequest("/metadata/status"),
   getSimilar: (bookId, limit = 6) =>
     apiRequest(`/books/${bookId}/similar?limit=${limit}`),
 

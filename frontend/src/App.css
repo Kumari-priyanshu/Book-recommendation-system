@@ -1029,12 +1029,45 @@ h2 em {
 
 .modal-stats {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
   padding: 12px 0;
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
   margin-bottom: 18px;
+}
+
+.modal-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.modal-section-header .reason-label {
+  margin-bottom: 0;
+}
+
+.meta-note {
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+
+.meta-source-pill {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--forest-tint);
+  color: var(--forest);
+}
+
+.subject-tag {
+  background: #ede9dc;
+  color: #4f4d42;
 }
 
 .modal-stats span {
