@@ -77,11 +77,12 @@ def get_shelf(request: Request, profile_id: str):
     pid = _safe_profile_id(profile_id)
     store = request.app.state.profile_store
     recommender = request.app.state.recommender
+    metadata_service = request.app.state.metadata_service
     profile = store.get_or_create_profile(pid)
     interactions = profile["interactions"]
 
     books = {
-        bucket: recommender.get_books_by_ids(book_ids)
+        bucket: metadata_service.apply_cached(recommender.get_books_by_ids(book_ids))
         for bucket, book_ids in interactions.items()
     }
     return ShelfResponse(

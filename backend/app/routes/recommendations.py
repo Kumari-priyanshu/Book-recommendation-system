@@ -14,6 +14,7 @@ router = APIRouter(prefix="/api", tags=["recommendations"])
 def recommend(request: Request, payload: RecommendationRequest):
     recommender = request.app.state.recommender
     store = request.app.state.profile_store
+    metadata_service = request.app.state.metadata_service
 
     if payload.seed_book_ids:
         missing = [bid for bid in payload.seed_book_ids if not recommender.has_book(bid)]
@@ -23,4 +24,7 @@ def recommend(request: Request, payload: RecommendationRequest):
                 detail=f"Seed book ID(s) not found in catalog: {missing}",
             )
 
-    return build_personalized_recommendations(payload, recommender, store)
+    result = build_personalized_recommendations(payload, recommender, store)
+    # Fast cache-only hydration so recommendations stay instant with zero external calls.
+    result["recommendations"] = metadata_service.apply_cached(result["recommendations"])
+    return result
