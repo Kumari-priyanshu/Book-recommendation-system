@@ -133,28 +133,26 @@ export default function BookDetailModal({
                   ★ {Number(display.averageRating || 0).toFixed(2)}
                 </strong>
               </div>
-              <div>
-                <span>RATINGS</span>
-                <strong>
-                  {display.ratingsCount
-                    ? display.ratingsCount.toLocaleString()
-                    : "Not available"}
-                </strong>
-              </div>
-              <div>
-                <span>PAGES</span>
-                <strong>
-                  {display.pageCount
-                    ? `${display.pageCount}`
-                    : metaLoading
-                    ? "Checking…"
-                    : "Not available"}
-                </strong>
-              </div>
-              <div>
-                <span>ISBN</span>
-                <strong>{display.isbn || "Not available"}</strong>
-              </div>
+              {display.ratingsCount > 0 && (
+                <div>
+                  <span>RATINGS</span>
+                  <strong>{display.ratingsCount.toLocaleString()}</strong>
+                </div>
+              )}
+              {(display.pageCount || metaLoading) && (
+                <div>
+                  <span>PAGES</span>
+                  <strong>
+                    {display.pageCount ? `${display.pageCount}` : "Checking…"}
+                  </strong>
+                </div>
+              )}
+              {display.isbn && (
+                <div>
+                  <span>ISBN</span>
+                  <strong>{display.isbn}</strong>
+                </div>
+              )}
             </div>
 
             <div className="modal-section">
