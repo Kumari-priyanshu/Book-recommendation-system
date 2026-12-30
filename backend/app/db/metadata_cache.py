@@ -1,8 +1,9 @@
 """Persistent SQLite cache for external book metadata enrichment.
 
 Stores validated records fetched from Open Library (primary) and Google Books
-(optional fallback) so the backend never hits external APIs on every page load
-and never loses cached entries across restarts.
+(optional fallback) so the backend never hits external APIs on every page load,
+never overwrites valid metadata with null/empty values, and persists cleanly
+across restarts (separate from user profiles and interaction storage).
 """
 
 from __future__ import annotations
@@ -35,8 +36,27 @@ def _parse_iso(value: Optional[str]) -> Optional[datetime]:
         return None
 
 
+def _is_present(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, dict)):
+        return len(value) > 0
+    return True
+
+
+def _merge_preserve_existing(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    """Never overwrite valid cached metadata fields with null or empty values."""
+    merged = dict(existing)
+    for key, value in incoming.items():
+        if _is_present(value):
+            merged[key] = value
+    return merged
+
+
 class MetadataCache:
-    """Thread-safe SQLite metadata cache with per-status retry policies."""
+    """Thread-safe SQLite metadata cache with per-status retry policies and resume state."""
 
     def __init__(
         self,
@@ -75,6 +95,12 @@ class MetadataCache:
 
                 CREATE INDEX IF NOT EXISTS idx_metadata_status
                     ON book_metadata_cache(status);
+
+                CREATE TABLE IF NOT EXISTS enrichment_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._conn.commit()
@@ -119,6 +145,28 @@ class MetadataCache:
             ).fetchall()
             return {int(row["book_id"]): self._row_to_dict(row) for row in rows}
 
+    def get_state(self, key: str) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM enrichment_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+            return None if row is None else str(row["value"])
+
+    def set_state(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO enrichment_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, str(value), _iso(_utc_now())),
+            )
+            self._conn.commit()
+
     def is_fresh(self, entry: Optional[Dict[str, Any]], *, now: Optional[datetime] = None) -> bool:
         """Return True if cached entry does not yet need re-fetching."""
         if entry is None:
@@ -137,7 +185,6 @@ class MetadataCache:
             return _iso(now + timedelta(days=self.partial_retry_days))
         if status == "missing":
             return _iso(now + timedelta(days=self.missing_retry_days))
-        # failed (network/API outage)
         return _iso(now + timedelta(hours=self.failed_retry_hours))
 
     def upsert(
@@ -150,15 +197,37 @@ class MetadataCache:
         last_error: Optional[str] = None,
     ) -> Dict[str, Any]:
         now = _utc_now()
-        retry_after = self._compute_retry_after(status, now)
-        payload = json.dumps(metadata) if metadata else None
 
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT attempts FROM book_metadata_cache WHERE book_id = ?",
+            existing_row = self._conn.execute(
+                "SELECT status, source, metadata_json, attempts FROM book_metadata_cache WHERE book_id = ?",
                 (int(book_id),),
             ).fetchone()
-            attempts = (int(existing["attempts"]) + 1) if existing else 1
+
+            existing_meta: Dict[str, Any] = {}
+            if existing_row and existing_row["metadata_json"]:
+                try:
+                    parsed = json.loads(existing_row["metadata_json"])
+                    if isinstance(parsed, dict):
+                        existing_meta = parsed
+                except json.JSONDecodeError:
+                    existing_meta = {}
+
+            # Never overwrite valid existing metadata with null or empty values.
+            has_incoming_values = any(_is_present(v) for v in (metadata or {}).values())
+            merged_meta = _merge_preserve_existing(existing_meta, metadata or {})
+            final_status = status
+            final_source = source
+
+            if existing_meta and not has_incoming_values and status in {"missing", "failed"}:
+                final_status = existing_row["status"]
+                final_source = existing_row["source"]
+            elif existing_row and existing_row["source"] and not source and merged_meta:
+                final_source = existing_row["source"]
+
+            retry_after = self._compute_retry_after(final_status, now)
+            payload = json.dumps(merged_meta) if merged_meta else None
+            attempts = (int(existing_row["attempts"]) + 1) if existing_row else 1
 
             self._conn.execute(
                 """
@@ -178,8 +247,8 @@ class MetadataCache:
                 """,
                 (
                     int(book_id),
-                    status,
-                    source,
+                    final_status,
+                    final_source,
                     payload,
                     last_error,
                     attempts,
@@ -195,19 +264,26 @@ class MetadataCache:
             return self._row_to_dict(row)
 
     def stats(self) -> Dict[str, Any]:
-        counts: Dict[str, int] = {
+        counts: Dict[str, Any] = {
             "enriched": 0,
             "partial": 0,
             "missing": 0,
             "failed": 0,
         }
+        by_source: Dict[str, int] = {}
         with self._lock:
             rows = self._conn.execute(
                 "SELECT status, COUNT(*) AS cnt FROM book_metadata_cache GROUP BY status"
             ).fetchall()
             for row in rows:
                 counts[row["status"]] = int(row["cnt"])
-        counts["total"] = sum(counts.values())
+            src_rows = self._conn.execute(
+                "SELECT COALESCE(source, 'none') AS src, COUNT(*) AS cnt FROM book_metadata_cache GROUP BY src"
+            ).fetchall()
+            for row in src_rows:
+                by_source[str(row["src"])] = int(row["cnt"])
+        counts["total"] = sum(v for k, v in counts.items() if k in {"enriched", "partial", "missing", "failed"})
+        counts["bySource"] = by_source
         return counts
 
     def close(self) -> None:
