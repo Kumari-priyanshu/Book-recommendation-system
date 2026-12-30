@@ -9,8 +9,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app.config import Settings
+from backend.app.db.metadata_cache import MetadataCache
 from backend.app.main import create_app
-from backend.app.services.metadata_enrichment import normalize_isbn10, normalize_isbn13
+from backend.app.services.metadata_enrichment import (
+    MetadataEnrichmentService,
+    _matches_title_and_author,
+    normalize_isbn10,
+    normalize_isbn13,
+)
 from engine.content_based.recommender_service import ShelfwiseRecommender
 
 
@@ -267,3 +273,177 @@ def test_incremental_batch_processing_and_search_hydration(tmp_path: Path, recom
             search = client.get("/api/books/search?q=The%20Hunger%20Games&limit=1").json()
             assert search["books"][0]["pageCount"] == 300
             assert search["books"][0]["publisher"] == "Test House"
+            assert batch2["providersUsed"]["open_library"] == 1
+            assert batch2["matchMethods"]["isbn10"] == 1
+
+
+def test_title_only_mismatch_is_rejected(tmp_path: Path):
+    assert _matches_title_and_author("The Hobbit", "J.R.R. Tolkien", "The Hobbit", ["J.R.R. Tolkien"])
+    assert not _matches_title_and_author("The Hobbit", "J.R.R. Tolkien", "The Hobbit", ["Completely Wrong Author"])
+
+    cache = MetadataCache(tmp_path / "mismatch.db")
+    try:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "openlibrary.org/search.json" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OLBAD1W",
+                                "title": "The Hobbit",
+                                "author_name": ["Someone Else"],
+                                "first_publish_year": 2020,
+                            }
+                        ]
+                    },
+                )
+            if "googleapis.com" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "volumeInfo": {
+                                    "title": "The Hobbit",
+                                    "authors": ["Wrong Person"],
+                                    "description": "Wrong book description.",
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+            svc = MetadataEnrichmentService(cache, request_interval_sec=0.0, http_client=http_client)
+            book = {"bookId": 99999, "title": "The Hobbit", "authors": "J.R.R. Tolkien", "isbn": None, "isbn13": None}
+            merged, _ = svc.enrich_book(book)
+            assert merged["metadataStatus"] == "missing"
+            assert merged["description"] is None
+    finally:
+        cache.close()
+
+
+def test_edition_missing_description_falls_through_to_title_author_work(tmp_path: Path):
+    cache = MetadataCache(tmp_path / "fallthrough.db")
+    try:
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "/isbn/0618260307.json" in url:
+                return httpx.Response(
+                    200,
+                    json={"number_of_pages": 320, "publishers": ["Houghton Mifflin"]},
+                )
+            if "/search.json" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OL262758W",
+                                "title": "The Hobbit",
+                                "author_name": ["J.R.R. Tolkien"],
+                            }
+                        ]
+                    },
+                )
+            if "/works/OL262758W.json" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "description": "In a hole in the ground there lived a hobbit.",
+                        "subjects": ["Fantasy", "Dragons"],
+                    },
+                )
+            return httpx.Response(404)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+            svc = MetadataEnrichmentService(cache, request_interval_sec=0.0, http_client=http_client)
+            book = {"bookId": 7, "title": "The Hobbit", "authors": "J.R.R. Tolkien", "isbn": "618260307", "isbn13": None}
+            merged, _ = svc.enrich_book(book)
+            assert merged["metadataStatus"] == "enriched"
+            assert merged["pageCount"] == 320
+            assert merged["description"] == "In a hole in the ground there lived a hobbit."
+            assert merged["workKey"] == "/works/OL262758W"
+    finally:
+        cache.close()
+
+
+def test_cache_never_overwrites_valid_metadata_with_null(tmp_path: Path):
+    cache = MetadataCache(tmp_path / "preserve.db")
+    try:
+        cache.upsert(
+            1,
+            status="enriched",
+            source="open_library",
+            metadata={"description": "Real description", "pageCount": 374, "publisher": "Scholastic"},
+        )
+        # Subsequent failed/empty write must preserve existing non-null fields.
+        after = cache.upsert(
+            1,
+            status="failed",
+            source=None,
+            metadata={"description": None, "pageCount": None},
+            last_error="temporary outage",
+        )
+        assert after["status"] == "partial" or after["status"] == "failed" or after["status"] == "enriched"
+        assert after["metadata"]["description"] == "Real description"
+        assert after["metadata"]["pageCount"] == 374
+        assert after["metadata"]["publisher"] == "Scholastic"
+
+        # Empty metadata=None on failure keeps original enriched status intact too.
+        after_empty = cache.upsert(1, status="failed", source=None, metadata=None, last_error="timeout")
+        assert after_empty["status"] == "enriched"
+        assert after_empty["source"] == "open_library"
+    finally:
+        cache.close()
+
+
+def test_isbn13_tried_before_isbn10_when_valid(tmp_path: Path):
+    seen_paths = []
+    cache = MetadataCache(tmp_path / "isbn13.db")
+    try:
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_paths.append(request.url.path)
+            if request.url.path == "/isbn/9780439023481.json":
+                return httpx.Response(
+                    200,
+                    json={
+                        "number_of_pages": 374,
+                        "description": "Valid ISBN-13 match.",
+                        "subjects": ["Dystopian"],
+                    },
+                )
+            return httpx.Response(404)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+            svc = MetadataEnrichmentService(cache, request_interval_sec=0.0, http_client=http_client)
+            book = {
+                "bookId": 1,
+                "title": "The Hunger Games",
+                "authors": "Suzanne Collins",
+                "isbn": "439023483",
+                "isbn13": "9780439023481",
+            }
+            merged, _ = svc.enrich_book(book)
+            assert seen_paths[0] == "/isbn/9780439023481.json"
+            assert merged["matchMethod"] == "isbn13"
+    finally:
+        cache.close()
+
+
+def test_enrichment_resume_state_persists(tmp_path: Path):
+    cache = MetadataCache(tmp_path / "resume.db")
+    try:
+        assert cache.get_state("last_offset") is None
+        cache.set_state("last_offset", "50")
+        assert cache.get_state("last_offset") == "50"
+    finally:
+        cache.close()
+
+    reopened = MetadataCache(tmp_path / "resume.db")
+    try:
+        assert reopened.get_state("last_offset") == "50"
+    finally:
+        reopened.close()
